@@ -161,7 +161,7 @@ function App() {
         let completed = false;
         for (let attempt = 0; attempt < 60; attempt += 1) {
           await new Promise(resolve => window.setTimeout(resolve, 2000));
-          const resultResponse = await fetch(\`${API_BASE}/api/command-result/${data.request_id}\`);
+          const resultResponse = await fetch(`${API_BASE}/api/command-result/${data.request_id}`);
           if (!resultResponse.ok) continue;
           const result = await resultResponse.json();
           if (result.status === "completed") {
@@ -183,7 +183,7 @@ function App() {
           setOrbState("idle");
           return;
         }
-        const completedText = [data.reply, data.plan ? \`Plan: ${data.plan}\` : "", data.intent ? \`Intent: ${data.intent}\` : ""].filter(Boolean).join("\n\n");
+        const completedText = [data.reply, data.plan ? `Plan: ${data.plan}` : "", data.intent ? `Intent: ${data.intent}` : ""].filter(Boolean).join("\n\n");
         setMessages(prev => prev.map(message => message.requestId === data.request_id
           ? { ...message, text: completedText, meta: data.mode === "guarded" ? "APPROVAL REQUIRED" : "ZAPIER AI RESPONSE" }
           : message));
