@@ -153,27 +153,50 @@ function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "The command could not be processed.");
-      if (["zapier_queued", "guarded"].includes(data.mode) && data.request_id) {
-        for (let attempt = 0; attempt < 40; attempt += 1) {
-          await new Promise(resolve => window.setTimeout(resolve, 1500));
-          const resultResponse = await fetch(`${API_BASE}/api/command-result/${data.request_id}`);
-          if (resultResponse.ok) {
-            const result = await resultResponse.json();
-            if (result.status === "completed") {
-              data.reply = result.reply;
-              data.mode = ["yes", "true", "required"].includes(String(result.approval_required || "no").toLowerCase()) ? "guarded" : "zapier_ai";
-              break;
-            }
+      if (data.mode === "zapier_pending" && data.request_id) {
+        const pendingTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        setMessages(prev => [...prev, { role: "assistant", text: "Working on it...", time: pendingTime, meta: "ZAPIER WORKFLOW · PROCESSING", requestId: data.request_id }]);
+        addLog({ title: "Zapier is processing command", detail: "Waiting for the secure callback response", time: "Now", status: "active" });
+
+        let completed = false;
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          await new Promise(resolve => window.setTimeout(resolve, 2000));
+          const resultResponse = await fetch(\`${API_BASE}/api/command-result/${data.request_id}\`);
+          if (!resultResponse.ok) continue;
+          const result = await resultResponse.json();
+          if (result.status === "completed") {
+            data.reply = result.reply || "Zapier completed the task.";
+            data.intent = result.intent || "";
+            data.plan = result.plan || "";
+            data.mode = ["yes", "true", "required"].includes(String(result.approval_required || "no").toLowerCase()) ? "guarded" : "zapier_ai";
+            completed = true;
+            break;
           }
+          if (result.status === "not_found") break;
         }
+        if (!completed) {
+          const timeoutText = "Zapier is taking longer than expected. Try again.";
+          setMessages(prev => prev.map(message => message.requestId === data.request_id
+            ? { ...message, text: timeoutText, meta: "ZAPIER RESPONSE DELAYED" }
+            : message));
+          addLog({ title: "Zapier response delayed", detail: "No completed callback received within 120 seconds", time: "Now", status: "pending" });
+          setOrbState("idle");
+          return;
+        }
+        const completedText = [data.reply, data.plan ? \`Plan: ${data.plan}\` : "", data.intent ? \`Intent: ${data.intent}\` : ""].filter(Boolean).join("\n\n");
+        setMessages(prev => prev.map(message => message.requestId === data.request_id
+          ? { ...message, text: completedText, meta: data.mode === "guarded" ? "APPROVAL REQUIRED" : "ZAPIER AI RESPONSE" }
+          : message));
       }
       const replyText = data.reply || "I received your command. The task router is ready for the next integration step.";
-      setMessages(prev => [...prev, {
-        role: "assistant",
-        text: replyText,
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        meta: data.mode === "local_action" ? "LOCAL WINDOWS ACTION COMPLETED" : data.mode === "zapier_ai" ? "ZAPIER AI RESPONSE" : data.mode === "zapier_queued" ? "ZAPIER WORKFLOW ACCEPTED · RESULT IN ZAPIER" : data.mode === "demo" ? "DEMO MODE" : data.mode === "guarded" ? "APPROVAL REQUIRED" : "JARVIS RESPONSE"
-      }]);
+      if (data.mode !== "zapier_ai" && data.mode !== "guarded") {
+        setMessages(prev => [...prev, {
+          role: "assistant",
+          text: replyText,
+          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          meta: data.mode === "local_action" ? "LOCAL WINDOWS ACTION COMPLETED" : data.mode === "zapier_queued" ? "ZAPIER WORKFLOW ACCEPTED · RESULT IN ZAPIER" : data.mode === "demo" ? "DEMO MODE" : "JARVIS RESPONSE"
+        }]);
+      }
       addLog({ title: data.mode === "local_action" ? "Local computer action completed" : data.mode === "zapier_ai" ? "Zapier AI responded" : data.mode === "zapier_queued" ? "Zapier workflow accepted command" : "Command processed", detail: data.mode === "local_action" ? "A safe allowlisted Windows action was launched" : data.mode === "zapier_queued" ? "Open Zapier run history for the completed result" : data.zapier_notified ? "Command delivered to the Zapier workflow" : "Backend returned a response", time: "Now", status: "complete" });
       if (voiceOutputOn && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
