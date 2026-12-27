@@ -5,6 +5,7 @@ import uuid
 import webbrowser
 import secrets
 import hmac
+import logging
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
@@ -18,8 +19,21 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = FastAPI(title="JARVIS AI API", version="0.2.0")
+logger = logging.getLogger("jarvis")
 PENDING_RESULTS: dict[str, dict] = {}
 CALLBACK_TOKEN = os.getenv("JARVIS_CALLBACK_TOKEN", "").strip()
+
+
+def cleanup_pending_results() -> None:
+    """Discard in-memory callback results older than 30 minutes."""
+    cutoff = datetime.now(timezone.utc).timestamp() - (30 * 60)
+    for key, item in list(PENDING_RESULTS.items()):
+        try:
+            created = datetime.fromisoformat(str(item.get("created_at", "")).replace("Z", "+00:00"))
+            if created.timestamp() < cutoff:
+                PENDING_RESULTS.pop(key, None)
+        except (TypeError, ValueError, OverflowError):
+            PENDING_RESULTS.pop(key, None)
 
 allowed_origins = os.getenv(
     "JARVIS_ALLOWED_ORIGINS",
@@ -256,6 +270,7 @@ async def health():
 
 @app.post("/api/command", response_model=CommandResponse)
 async def process_command(payload: CommandRequest):
+    cleanup_pending_results()
     request_id = str(uuid.uuid4())
     command = payload.command.strip()
 
@@ -291,7 +306,7 @@ async def process_command(payload: CommandRequest):
         command, request_id, payload.session_id
     )
     zapier_output = extract_zapier_output(zapier_result)
-    if zapier_notified:
+    if zapier_notified and request_id not in PENDING_RESULTS:
         PENDING_RESULTS[request_id] = {"status": "pending", "created_at": datetime.now(timezone.utc).isoformat()}
 
     # Never execute high-impact actions automatically, even if an AI workflow
@@ -331,30 +346,40 @@ async def process_command(payload: CommandRequest):
             created_at=datetime.now(timezone.utc).isoformat(),
         )
 
+    # A Catch Hook acknowledgement confirms delivery, not completion. Wait for
+    # the authenticated callback instead of falling through to the LLM provider.
+    if zapier_notified:
+        return CommandResponse(
+            request_id=request_id,
+            reply="Working on it...",
+            mode="zapier_pending",
+            zapier_notified=True,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+
     try:
         model_reply = await ask_model(command)
+    except httpx.HTTPStatusError as exc:
+        logger.error("AI provider request failed; status_code=%s", exc.response.status_code)
+        model_reply = None
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="The configured AI provider could not be reached.") from exc
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.error("AI provider connection failed; status_code=%s; error_type=%s", status_code, type(exc).__name__)
+        model_reply = None
     except (KeyError, IndexError, TypeError) as exc:
-        raise HTTPException(status_code=502, detail="The AI provider returned an unexpected response.") from exc
+        logger.error("AI provider returned an unexpected response; error_type=%s", type(exc).__name__)
+        model_reply = None
+    except Exception as exc:
+        logger.error("AI provider failed unexpectedly; error_type=%s", type(exc).__name__)
+        model_reply = None
 
     if model_reply:
         reply, mode = model_reply, "live"
-        if zapier_notified:
-            reply += "\n\nJARVIS automation: command successfully forwarded to Zapier."
-    elif zapier_notified:
-        reply = (
-            "Your command was successfully delivered to the JARVIS workflow on Zapier. "
-            "Zapier processes the command in the cloud, but its completed result was not "
-            "returned to this local dashboard. Open the Zapier workflow run to view the "
-            "AI result. No external action is claimed as completed by this screen."
-        )
-        mode = "zapier_queued"
     else:
         reply = (
-            "I received your instruction, but Zapier is not reachable/configured. "
-            "Add the JARVIS Catch Hook URL to backend/.env. You can also add an "
-            "AI provider key to enable local live reasoning."
+            "I'm having trouble reaching the AI service right now. Your request was received, "
+            "but I couldn't generate a live response. Please check the AI provider configuration "
+            "or try again shortly."
         )
         mode = "demo"
 
@@ -376,12 +401,22 @@ async def zapier_callback(payload: dict, authorization: Optional[str] = Header(d
     response = str(payload.get("response", "")).strip()
     if not request_id or not response:
         raise HTTPException(status_code=400, detail="request_id and response are required")
+    cleanup_pending_results()
     PENDING_RESULTS[request_id] = {"status": "completed", "reply": response, "mode": "zapier_ai", "intent": payload.get("intent", ""), "plan": payload.get("plan", ""), "approval_required": payload.get("approval_required", "no"), "created_at": datetime.now(timezone.utc).isoformat()}
     return {"received": True, "request_id": request_id}
 
 @app.get("/api/command-result/{request_id}")
 async def command_result(request_id: str):
+    cleanup_pending_results()
     result = PENDING_RESULTS.get(request_id)
     if not result:
         return {"status": "not_found"}
-    return result
+    if result.get("status") == "completed":
+        return {
+            "status": "completed",
+            "reply": result.get("reply", ""),
+            "mode": result.get("mode", "zapier_ai"),
+            "intent": result.get("intent", ""),
+            "plan": result.get("plan", ""),
+        }
+    return {"status": "pending"}
